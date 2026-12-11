@@ -6,7 +6,13 @@ from sigma.conditions import ConditionAND, ConditionFieldEqualsValueExpression, 
 from sigma.conversion.base import TextQueryBackend
 from sigma.conversion.deferred import DeferredQueryExpression
 from sigma.conversion.state import ConversionState
-from sigma.correlations import SigmaCorrelationConditionOperator, SigmaCorrelationRule
+from sigma.correlations import (
+    SigmaCorrelationConditionOperator,
+    SigmaCorrelationFieldAliases,
+    SigmaCorrelationRule,
+    SigmaCorrelationType,
+    SigmaRuleReference,
+)
 from sigma.processing.transformations import SetStateTransformation
 from sigma.types import SigmaCompareExpression, SigmaNumber, SigmaString, SpecialChars
 
@@ -186,6 +192,19 @@ class KustoBackend(TextQueryBackend):
     correlation_search_field_normalization_expression: ClassVar[str] = "| extend {alias} = {field}"
     correlation_search_field_normalization_expression_joiner: ClassVar[str] = "\n"
 
+    # KQL identifier (column name or one segment of a dynamic property path)
+    kql_identifier_pattern: ClassVar[Pattern] = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+
+    # Correlation types whose value field is aggregated numerically (sum/avg/percentile)
+    numeric_value_correlation_types: ClassVar[frozenset] = frozenset(
+        {
+            SigmaCorrelationType.VALUE_SUM,
+            SigmaCorrelationType.VALUE_AVG,
+            SigmaCorrelationType.VALUE_MEDIAN,
+            SigmaCorrelationType.VALUE_PERCENTILE,
+        }
+    )
+
     # value_count correlation
     value_count_aggregation_expression: ClassVar[Dict[str, str]] = {
         "default": "| summarize ValueCount = count_distinct({field}) by bin({timestamp}, {timespan}){groupby}"
@@ -253,7 +272,9 @@ class KustoBackend(TextQueryBackend):
             base_rule = rule_ref.rule
             rule_id = str(base_rule.name or base_rule.id)
             table = self._get_rule_table(base_rule)
-            normalization = self.convert_correlation_search_field_normalization_expression(rule.aliases, rule_ref)
+            normalization = self.convert_correlation_search_field_normalization_expression(
+                rule.aliases, rule_ref, self._numeric_value_fields(rule)
+            )
             auto_norm = self._build_groupby_normalization(rule, rule_ref)
             for query in base_rule.get_conversion_result():
                 full_query = query
@@ -310,7 +331,9 @@ class KustoBackend(TextQueryBackend):
             base_rule = rule_ref.rule
             rule_id = str(base_rule.name or base_rule.id)
             table = self._get_rule_table(base_rule)
-            normalization = self.convert_correlation_search_field_normalization_expression(rule.aliases, rule_ref)
+            normalization = self.convert_correlation_search_field_normalization_expression(
+                rule.aliases, rule_ref, self._numeric_value_fields(rule)
+            )
             auto_norm = self._build_groupby_normalization(rule, rule_ref)
             for query in base_rule.get_conversion_result():
                 full_query = query
@@ -450,6 +473,60 @@ class KustoBackend(TextQueryBackend):
         # See issue #13
         return re.sub(r"\\\*", r"*", converted)
 
+    def _kql_quote_name(self, name: str) -> str:
+        """Return *name* as a KQL column/property reference: bare if it is a plain identifier,
+        otherwise bracket-quoted (``['name']``).  Single quotes alone would make it a string literal."""
+        if self.kql_identifier_pattern.match(name):
+            return name
+        return "['" + name.replace("\\", "\\\\").replace("'", "\\'") + "']"
+
+    def _kql_field_expression(self, field: str, cast: str = "tostring") -> str:
+        """Return a KQL expression reading *field* as a column or a nested dynamic property.
+
+        Dots denote nesting (``InitiatedBy.user.id``), as Log Analytics column names cannot
+        contain dots.  Nested values are ``dynamic``, which ``summarize ... by`` rejects and
+        which clashes with ``string`` columns of the same name across ``union`` legs, so they
+        are wrapped in *cast*.  Top-level columns keep their native type.
+        """
+        segments = field.split(".")
+        if len(segments) == 1 or not all(segments):
+            return self._kql_quote_name(field)
+        path = self._kql_quote_name(segments[0]) + "".join(
+            f".{segment}" if self.kql_identifier_pattern.match(segment) else self._kql_quote_name(segment)
+            for segment in segments[1:]
+        )
+        return f"{cast}({path})"
+
+    def _numeric_value_fields(self, rule: SigmaCorrelationRule) -> frozenset:
+        """Fields aggregated numerically by *rule* (value_sum/avg/median/percentile field reference)."""
+        fieldref = getattr(rule.condition, "fieldref", None)
+        if rule.type in self.numeric_value_correlation_types and fieldref:
+            return frozenset({fieldref})
+        return frozenset()
+
+    def convert_correlation_search_field_normalization_expression(
+        self,
+        aliases: SigmaCorrelationFieldAliases,
+        rule_reference: SigmaRuleReference,
+        numeric_fields: frozenset = frozenset(),
+    ) -> str:
+        """Emit ``| extend <alias> = <field>`` lines for the given referenced rule.
+
+        Overrides the base implementation, which runs both sides through
+        ``escape_and_quote_field`` and therefore turns dotted fields into string literals
+        (``'InitiatedBy.user.id'``).  Aliases listed in *numeric_fields* are cast with
+        ``todouble`` instead of ``tostring`` so numeric aggregations keep working.
+        """
+        return self.correlation_search_field_normalization_expression_joiner.join(
+            self.correlation_search_field_normalization_expression.format(
+                alias=self._kql_quote_name(alias.alias),
+                field=self._kql_field_expression(field, "todouble" if alias.alias in numeric_fields else "tostring"),
+            )
+            for alias in aliases
+            for alias_rule_reference, field in alias.mapping.items()
+            if alias_rule_reference == rule_reference
+        )
+
     def convert_correlation_search(self, rule: SigmaCorrelationRule, **kwargs) -> str:
         """Override to include table names in multi-rule correlation sub-queries.
         For single-rule correlation, delegates to the base class and lets postprocessing
@@ -464,7 +541,9 @@ class KustoBackend(TextQueryBackend):
             base_rule = rule_ref.rule
             queries = base_rule.get_conversion_result()
             table = self._get_rule_table(base_rule)
-            normalization = self.convert_correlation_search_field_normalization_expression(rule.aliases, rule_ref)
+            normalization = self.convert_correlation_search_field_normalization_expression(
+                rule.aliases, rule_ref, self._numeric_value_fields(rule)
+            )
             for query in queries:
                 full_query = query
                 if normalization:
@@ -623,7 +702,7 @@ class KustoBackend(TextQueryBackend):
             canonical = Counter(mapped_names).most_common(1)[0][0]
             my_mapped = self._resolve_field_for_table(sigma_field, table, base_rule)
             if my_mapped != canonical:
-                extends.append(f"| extend {canonical} = {my_mapped}")
+                extends.append(f"| extend {canonical} = {self._kql_field_expression(my_mapped)}")
         return "\n".join(extends)
 
     def _get_timestamp_field(self) -> str:

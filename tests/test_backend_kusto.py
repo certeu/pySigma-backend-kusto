@@ -697,3 +697,112 @@ def test_kusto_multi_rule_correlation_yaml_set_state_tables(yaml_set_state_backe
     assert query.startswith("union\n")
     assert '(\nSigninLogs\n| where FieldA =~ "x"' in query
     assert '(\nAuditLogs\n| where FieldB =~ "y"' in query
+
+
+_alias_base_rules = """
+title: App Credential Added
+name: app_cred_added
+status: test
+logsource:
+    product: azure
+    service: auditlogs
+detection:
+    sel:
+        OperationName: Add service principal credentials
+    condition: sel
+---
+title: Key Vault Secret Read
+name: kv_secret_read
+status: test
+logsource:
+    product: azure
+    service: activitylogs
+detection:
+    sel:
+        OperationName: SecretGet
+    condition: sel
+---
+title: Correlation
+status: test
+correlation:
+    rules:
+        - app_cred_added
+        - kv_secret_read
+    timespan: 15m
+"""
+
+
+@pytest.mark.parametrize(
+    "correlation_fields",
+    [
+        "    type: temporal\n",
+        "    type: temporal_ordered\n",
+        "    type: event_count\n    condition:\n        gte: 2\n",
+        "    type: value_count\n    condition:\n        gte: 2\n        field: OperationName\n",
+    ],
+    ids=["temporal", "temporal_ordered", "event_count", "value_count"],
+)
+def test_kusto_correlation_alias_nested_fields(kusto_backend_no_pipeline: KustoBackend, correlation_fields):
+    """Aliases over nested (dotted) fields must reference the dynamic property, not a string literal,
+    and be cast to string so they can be used as summarize group keys across union legs."""
+    aliases = """    group-by:
+        - actor
+    aliases:
+        actor:
+            app_cred_added: InitiatedBy.user.id
+            kv_secret_read: Identity.claim.oid
+"""
+    query = kusto_backend_no_pipeline.convert(
+        SigmaCollection.from_yaml(_alias_base_rules + correlation_fields + aliases)
+    )[-1]
+    assert "| extend actor = tostring(InitiatedBy.user.id)" in query
+    assert "| extend actor = tostring(Identity.claim.oid)" in query
+    assert "'InitiatedBy.user.id'" not in query
+    assert "'Identity.claim.oid'" not in query
+    assert ", actor" in query
+
+
+def test_kusto_correlation_alias_flat_fields_unchanged(kusto_backend_no_pipeline: KustoBackend):
+    """Aliases over top-level columns keep their native type (no cast)."""
+    aliases = """    type: temporal
+    group-by:
+        - actor
+    aliases:
+        actor:
+            app_cred_added: InitiatedByUserId
+            kv_secret_read: Caller
+"""
+    query = kusto_backend_no_pipeline.convert(SigmaCollection.from_yaml(_alias_base_rules + aliases))[-1]
+    assert "| extend actor = InitiatedByUserId\n" in query
+    assert "| extend actor = Caller\n" in query
+
+
+def test_kusto_correlation_alias_numeric_aggregation(kusto_backend_no_pipeline: KustoBackend):
+    """A nested alias used as the value_sum field is cast to a number, not a string."""
+    aliases = """    type: value_sum
+    condition:
+        gte: 100
+        field: bytes
+    aliases:
+        bytes:
+            app_cred_added: Properties.size
+            kv_secret_read: properties.responseSize
+"""
+    query = kusto_backend_no_pipeline.convert(SigmaCollection.from_yaml(_alias_base_rules + aliases))[-1]
+    assert "| extend bytes = todouble(Properties.size)" in query
+    assert "| extend bytes = todouble(properties.responseSize)" in query
+    assert "sum(bytes)" in query
+
+
+@pytest.mark.parametrize(
+    "field,expected",
+    [
+        ("Account", "Account"),
+        ("InitiatedBy.user.id", "tostring(InitiatedBy.user.id)"),
+        ("Properties.some-key", "tostring(Properties['some-key'])"),
+        ("odd-column", "['odd-column']"),
+        ("it's", "['it\\'s']"),
+    ],
+)
+def test_kusto_field_expression(kusto_backend_no_pipeline: KustoBackend, field, expected):
+    assert kusto_backend_no_pipeline._kql_field_expression(field) == expected
